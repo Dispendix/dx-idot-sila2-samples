@@ -74,6 +74,23 @@ _dispensingServiceClient.DispenseProtocol_Info
 _dispensingServiceClient.DispenseProtocol_Result
 ```
 
+#### Redispensing Missed Droplets
+
+`RedispenseMissedDrops` in `ClientSample.cs` completes the droplets that drop detection reported as missed in the last `DispenseProtocol` run, like "Complete missed droplets" in I.DOT Assay Studio:
+
+1. It reads `DropDetectionResult` and calculates the missed volume of every step: `TargetVolume / TargetDropCount * (TargetDropCount - DetectedDropCount)`.
+2. It writes a copy of the dispensed CSV protocol (`<name>_redispense1.csv`, in the same folder) that keeps the header and settings, but only the steps with missed droplets, with the missed volume.
+3. It dispenses that protocol with `DispenseProtocol`. If droplets are missed again, it repeats, up to `maxAttempts` times (1 by default).
+
+Call it right after the dispense run, while the plates are still loaded: it redispenses from the same source wells into the same target plate. Only call it when `DispenseProtocol` returned `true`: after a failed or aborted run, the drop detection results can still be the ones of an earlier run. It redispenses nothing if no droplet was detected at all (for example when drop detection is switched off), and it stops when a redispense run fails.
+
+```csharp
+if (await clientSample.DispenseProtocol(protocolPath, false))
+{
+    await clientSample.RedispenseMissedDrops(protocolPath, maxAttempts: 2);
+}
+```
+
 #### Non-Observable Command
 
 A non-observablecommand is an RPC that will return immediately without streaming data during invocation. It has a simpler implementation on the client side.
