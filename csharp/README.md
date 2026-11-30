@@ -74,6 +74,33 @@ _dispensingServiceClient.DispenseProtocol_Info
 _dispensingServiceClient.DispenseProtocol_Result
 ```
 
+#### Redispensing Missed Droplets
+
+`RedispenseMissedDrops` in `ClientSample.cs` completes the droplets that drop detection reported as missed in the last `DispenseProtocol` run, like "Complete missed droplets" in I.DOT Assay Studio. It calculates the missed volume of every step from `DropDetectionResult` (`TargetVolume / TargetDropCount * (TargetDropCount - DetectedDropCount)`), writes a copy of the protocol with only those steps (`<name>_redispense.csv`) and dispenses it.
+
+Call it only after `DispenseProtocol` returned `true`, while the plates are still loaded. To retry again, call it again.
+
+```csharp
+if (await clientSample.DispenseProtocol(protocolPath, false))
+{
+    await clientSample.RedispenseMissedDrops(protocolPath);
+}
+```
+
+#### Dispensing Multi-Plate Protocols
+
+I.DOT Assay Studio protocols can use several source and target plates, but `DispenseProtocol` only accepts one of each. `DispenseMultiPlateProtocol` in `ClientSample.cs` splits such a protocol with `CsvProtocol.SplitByPlates` into one part per source plate and target plate pair (`<name>_part1.csv`, `<name>_part2.csv`, ...), in the order the pairs first appear in the file. It then dispenses the parts one after the other. Before a part with other plates, it ejects the trays and waits for the operator to change the plates; replace that with your robot or scheduler. After each part, it redispenses the missed droplets.
+
+```csharp
+await clientSample.DispenseMultiPlateProtocol(protocolPath);
+```
+
+The sample keeps things simple. For a production integration, also consider:
+
+- Order of the steps: the order of the plate pairs in the file decides how often plates are changed. List all steps of a source plate together, as in `Resources/TestSilaMultiPlate.csv`.
+- Source wells used by several parts: the I.DOT calculates the fill volume of a source well from the steps of the protocol it dispenses, and dispense-to-waste runs again in every part. If your liquid class depends on the fill volume, adjust "Additional Volume Per Source Well" in the part files.
+- Checking the plates with `ReadBarcodeOnPlate` against the barcodes in the protocol, and continuing a run that stopped at a failed part.
+
 #### Non-Observable Command
 
 A non-observablecommand is an RPC that will return immediately without streaming data during invocation. It has a simpler implementation on the client side.
