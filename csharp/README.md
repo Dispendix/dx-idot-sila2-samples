@@ -76,37 +76,30 @@ _dispensingServiceClient.DispenseProtocol_Result
 
 #### Redispensing Missed Droplets
 
-`RedispenseMissedDrops` in `ClientSample.cs` completes the droplets that drop detection reported as missed in the last `DispenseProtocol` run, like "Complete missed droplets" in I.DOT Assay Studio:
+`RedispenseMissedDrops` in `ClientSample.cs` completes the droplets that drop detection reported as missed in the last `DispenseProtocol` run, like "Complete missed droplets" in I.DOT Assay Studio. It calculates the missed volume of every step from `DropDetectionResult` (`TargetVolume / TargetDropCount * (TargetDropCount - DetectedDropCount)`), writes a copy of the protocol with only those steps (`<name>_redispense.csv`) and dispenses it.
 
-1. It reads `DropDetectionResult` and calculates the missed volume of every step: `TargetVolume / TargetDropCount * (TargetDropCount - DetectedDropCount)`.
-2. It writes a copy of the dispensed CSV protocol (`<name>_redispense1.csv`, in the same folder) that keeps the header and settings, but only the steps with missed droplets, with the missed volume.
-3. It dispenses that protocol with `DispenseProtocol`. If droplets are missed again, it repeats, up to `maxAttempts` times (1 by default).
-
-Call it right after the dispense run, while the plates are still loaded: it redispenses from the same source wells into the same target plate. Only call it when `DispenseProtocol` returned `true`: after a failed or aborted run, the drop detection results can still be the ones of an earlier run. It redispenses nothing if no droplet was detected at all (for example when drop detection is switched off), and it stops when a redispense run fails.
+Call it only after `DispenseProtocol` returned `true`, while the plates are still loaded. To retry again, call it again.
 
 ```csharp
 if (await clientSample.DispenseProtocol(protocolPath, false))
 {
-    await clientSample.RedispenseMissedDrops(protocolPath, maxAttempts: 2);
+    await clientSample.RedispenseMissedDrops(protocolPath);
 }
 ```
 
 #### Dispensing Multi-Plate Protocols
 
-I.DOT Assay Studio protocols can use several source and target plates, but `DispenseProtocol` only accepts one source plate and one target plate. `DispenseMultiPlateProtocol` in `ClientSample.cs` dispenses such a protocol in parts:
-
-1. `MultiPlateProtocol.Split` groups the steps by source plate and target plate (identifier, plate type and barcode), in the order each pair first appears in the file. Every pair is written to its own protocol next to the original (`<name>_part1.csv`, `<name>_part2.csv`, ...), with the header and settings of the original.
-2. Before each part, `LoadPlates` ejects the trays whose plate changes, asks the operator to insert the plates, retracts the trays and checks the barcodes, when the protocol has barcodes and the barcode reader is available. Override `LoadPlates` to let a robot or scheduler swap the plates instead.
-3. Each part is dispensed with `DispenseProtocol`, and its missed droplets are redispensed with `RedispenseMissedDrops` before the plates are swapped.
-4. If a part fails, the run stops and prints the part to continue with (`startAtPart`).
-
-The order of the plate pairs in the file decides how often plates are swapped. To swap the source plate as rarely as possible, list all steps of a source plate together, as in `Resources/TestSilaMultiPlate.csv`.
-
-When a source well is used by several parts, the splitter adds the volume that later parts still need to its "Additional Volume Per Source Well" in the earlier parts, so that the fill volume the I.DOT calculates stays right. Dispense-to-waste runs in every part, so such a well needs that volume extra; the splitter prints how much.
+I.DOT Assay Studio protocols can use several source and target plates, but `DispenseProtocol` only accepts one of each. `DispenseMultiPlateProtocol` in `ClientSample.cs` splits such a protocol with `CsvProtocol.SplitByPlates` into one part per source plate and target plate pair (`<name>_part1.csv`, `<name>_part2.csv`, ...), in the order the pairs first appear in the file. It then dispenses the parts one after the other. Before a part with other plates, it ejects the trays and waits for the operator to change the plates; replace that with your robot or scheduler. After each part, it redispenses the missed droplets.
 
 ```csharp
-await clientSample.DispenseMultiPlateProtocol(protocolPath, startAtPart: 1, maxRedispenseAttempts: 1);
+await clientSample.DispenseMultiPlateProtocol(protocolPath);
 ```
+
+The sample keeps things simple. For a production integration, also consider:
+
+- Order of the steps: the order of the plate pairs in the file decides how often plates are changed. List all steps of a source plate together, as in `Resources/TestSilaMultiPlate.csv`.
+- Source wells used by several parts: the I.DOT calculates the fill volume of a source well from the steps of the protocol it dispenses, and dispense-to-waste runs again in every part. If your liquid class depends on the fill volume, adjust "Additional Volume Per Source Well" in the part files.
+- Checking the plates with `ReadBarcodeOnPlate` against the barcodes in the protocol, and continuing a run that stopped at a failed part.
 
 #### Non-Observable Command
 

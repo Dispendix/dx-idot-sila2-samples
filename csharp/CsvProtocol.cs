@@ -1,178 +1,86 @@
-using System.Globalization;
 using System.Text;
 
+/// <summary>A part of a multi-plate protocol that uses one source plate and one target plate, as DispenseProtocol requires.</summary>
+public sealed record PlatePairProtocol(string SourcePlate, string TargetPlate, string FilePath);
+
 /// <summary>
-/// A protocol in the I.DOT CSV format: an optional "sep=," line, a protocol information line, a protocol settings line
-/// (e.g. "DispenseToWaste=True,DispenseToWasteCycles=3,..."), the column header and one row per dispensing step.
+/// Minimal reader and writer for the I.DOT CSV protocol format: a few header lines (separator, protocol information and
+/// settings), the column header and one row per dispensing step. Fields are separated by commas and are not quoted.
 /// </summary>
 public sealed class CsvProtocol
 {
-    private CsvProtocol(char separator, List<string> headerLines, string[] columns, List<string[]> steps)
-    {
-        Separator = separator;
-        HeaderLines = headerLines;
-        Columns = columns;
-        Steps = steps;
-    }
-
-    public char Separator { get; }
-
     /// <summary>All lines up to and including the column header. They are written unchanged by <see cref="Save"/>.</summary>
-    public IReadOnlyList<string> HeaderLines { get; }
+    public List<string> HeaderLines { get; } = new();
 
-    public string[] Columns { get; }
+    public string[] Columns { get; private set; } = Array.Empty<string>();
 
-    /// <summary>The dispensing steps. Every row has at least as many fields as there are <see cref="Columns"/>.</summary>
-    public IReadOnlyList<string[]> Steps { get; }
+    public List<string[]> Steps { get; } = new();
 
     public static CsvProtocol Load(string path)
     {
-        string[] lines = File.ReadAllLines(path);
-
-        char separator = ',';
-        int headerIndex = -1;
-        string[] columns = Array.Empty<string>();
-        for (int i = 0; i < lines.Length; i++)
+        var protocol = new CsvProtocol();
+        foreach (string line in File.ReadAllLines(path))
         {
-            if (lines[i].StartsWith("sep=", StringComparison.OrdinalIgnoreCase) && lines[i].Length > 4)
+            if (protocol.Columns.Length == 0)
             {
-                separator = lines[i][4];
-                continue;
-            }
-
-            string[] fields = SplitLine(lines[i], separator);
-            if (fields.Contains("Source Well") && fields.Contains("Target Well"))
-            {
-                headerIndex = i;
-                columns = fields;
-                break;
-            }
-        }
-
-        if (headerIndex < 0)
-        {
-            throw new InvalidDataException($"{path} has no column header with 'Source Well' and 'Target Well' columns.");
-        }
-
-        var steps = new List<string[]>();
-        foreach (string line in lines.Skip(headerIndex + 1))
-        {
-            string[] fields = SplitLine(line, separator);
-            bool isEmpty = fields.All(string.IsNullOrWhiteSpace);
-            bool isRepeatedHeader = fields.SequenceEqual(columns);
-            if (isEmpty || isRepeatedHeader)
-            {
-                continue;
-            }
-
-            if (fields.Length < columns.Length)
-            {
-                Array.Resize(ref fields, columns.Length);
-                for (int i = 0; i < fields.Length; i++)
+                protocol.HeaderLines.Add(line);
+                if (line.Contains("Source Well"))
                 {
-                    fields[i] ??= string.Empty;
+                    protocol.Columns = line.Split(',');
                 }
             }
-
-            steps.Add(fields);
+            else if (line.Trim(',', ' ').Length > 0)
+            {
+                protocol.Steps.Add(line.Split(','));
+            }
         }
 
-        return new CsvProtocol(separator, lines.Take(headerIndex + 1).ToList(), columns, steps);
+        if (protocol.Columns.Length == 0)
+        {
+            throw new InvalidDataException($"{path} has no column header.");
+        }
+
+        return protocol;
     }
 
-    /// <summary>Index of the column with this exact name, or -1.</summary>
-    public int GetColumn(string name) => Array.FindIndex(Columns, c => c.Trim().Equals(name, StringComparison.OrdinalIgnoreCase));
+    /// <summary>Writes the header lines of this protocol with the given steps, with the UTF-8 BOM the I.DOT CSV files use.</summary>
+    public void Save(string path, IEnumerable<string[]> steps) =>
+        File.WriteAllLines(path, HeaderLines.Concat(steps.Select(step => string.Join(',', step))), new UTF8Encoding(true));
 
-    /// <summary>Index of the first column whose name starts with this text (e.g. "Volume" for "Volume [uL]"), or -1.</summary>
-    public int FindColumn(string prefix) => Array.FindIndex(Columns, c => c.Trim().StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>A value of the protocol settings line, e.g. GetSetting("DispenseToWasteCycles") returns "3".</summary>
-    public string? GetSetting(string key)
+    /// <summary>Index of a column, e.g. Column("Volume [uL]").</summary>
+    public int Column(string name)
     {
-        foreach (string line in HeaderLines)
-        {
-            foreach (string field in SplitLine(line, Separator))
-            {
-                int equals = field.IndexOf('=');
-                if (equals > 0 && field[..equals].Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
-                {
-                    return field[(equals + 1)..].Trim();
-                }
-            }
-        }
-
-        return null;
+        int index = Array.FindIndex(Columns, column => column.Trim().Equals(name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0 ? index : throw new InvalidDataException($"The protocol has no '{name}' column.");
     }
 
-    /// <summary>Writes the header of this protocol with the given steps, keeping the UTF-8 BOM that the I.DOT CSV files use.</summary>
-    public void Save(string path, IEnumerable<string[]> steps)
+    /// <summary>
+    /// Splits a protocol with several source and/or target plates into one protocol per source plate and target plate pair,
+    /// in the order each pair first appears in the file. The parts are written next to the original as "&lt;name&gt;_part1.csv",
+    /// "&lt;name&gt;_part2.csv", ... and keep its header lines and the order of its steps.
+    /// </summary>
+    public static List<PlatePairProtocol> SplitByPlates(string protocolPath)
     {
-        IEnumerable<string> lines = HeaderLines.Concat(steps.Select(fields => JoinLine(fields, Separator)));
-        File.WriteAllLines(path, lines, new UTF8Encoding(true));
+        CsvProtocol protocol = Load(protocolPath);
+        int[] source = { protocol.Column("Source Plate"), protocol.Column("Source Plate Type"), protocol.Column("Source Plate Barcode") };
+        int[] target = { protocol.Column("Target Plate"), protocol.Column("Target Plate Type"), protocol.Column("Target Plate Barcode") };
+        // The I.DOT treats the same target plate with another waste well as another plate
+        int wasteWell = protocol.Column("Waste Well");
+
+        string Plate(string[] step, int[] columns) =>
+            $"{step[columns[0]]} ({step[columns[1]]}{(step[columns[2]].Length > 0 ? $", barcode {step[columns[2]]}" : "")})";
+
+        string baseName = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(protocolPath))!, Path.GetFileNameWithoutExtension(protocolPath));
+
+        // GroupBy keeps the order in which the pairs first appear, and the order of the steps within each pair
+        return protocol.Steps
+            .GroupBy(step => (Source: Plate(step, source), Target: Plate(step, target), WasteWell: step[wasteWell]))
+            .Select((pair, i) =>
+            {
+                string partPath = $"{baseName}_part{i + 1}.csv";
+                protocol.Save(partPath, pair);
+                return new PlatePairProtocol(pair.Key.Source, pair.Key.Target, partPath);
+            })
+            .ToList();
     }
-
-    /// <summary>Parses a volume field. The I.DOT accepts both "." and "," as decimal separator.</summary>
-    public static double ParseVolume(string value) =>
-        double.TryParse(value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double volume) ? volume : 0;
-
-    public static string FormatVolume(double volume) => volume.ToString("0.######", CultureInfo.InvariantCulture);
-
-    /// <summary>Brings well names into one format, so "A01" from a CSV protocol and "A1" match.</summary>
-    public static string NormalizeWell(string well)
-    {
-        string trimmed = well.Trim().ToUpperInvariant();
-        int letters = 0;
-        while (letters < trimmed.Length && char.IsLetter(trimmed[letters]))
-        {
-            letters++;
-        }
-
-        return letters > 0 && int.TryParse(trimmed[letters..], out int column) ? $"{trimmed[..letters]}{column}" : trimmed;
-    }
-
-    private static string[] SplitLine(string line, char separator)
-    {
-        var fields = new List<string>();
-        var field = new StringBuilder();
-        bool inQuotes = false;
-        for (int i = 0; i < line.Length; i++)
-        {
-            char c = line[i];
-            if (inQuotes)
-            {
-                if (c != '"')
-                {
-                    field.Append(c);
-                }
-                else if (i + 1 < line.Length && line[i + 1] == '"')
-                {
-                    field.Append('"');
-                    i++;
-                }
-                else
-                {
-                    inQuotes = false;
-                }
-            }
-            else if (c == '"')
-            {
-                inQuotes = true;
-            }
-            else if (c == separator)
-            {
-                fields.Add(field.ToString());
-                field.Clear();
-            }
-            else
-            {
-                field.Append(c);
-            }
-        }
-
-        fields.Add(field.ToString());
-        return fields.ToArray();
-    }
-
-    private static string JoinLine(IEnumerable<string> fields, char separator) =>
-        string.Join(separator, fields.Select(f => f.IndexOf(separator) >= 0 || f.Contains('"') ? $"\"{f.Replace("\"", "\"\"")}\"" : f));
 }
