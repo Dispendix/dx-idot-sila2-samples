@@ -57,6 +57,7 @@
   <ItemGroup>
     <None Remove="appsettings.json" />
     <None Remove="Resources\TestSila.csv" />
+    <None Remove="Resources\TestSilaMultiPlate.csv" />
   </ItemGroup>
 
   <ItemGroup>
@@ -67,6 +68,9 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Resources\TestSila.csv">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\TestSilaMultiPlate.csv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </EmbeddedResource>
   </ItemGroup>

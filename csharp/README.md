@@ -91,6 +91,23 @@ if (await clientSample.DispenseProtocol(protocolPath, false))
 }
 ```
 
+#### Dispensing Multi-Plate Protocols
+
+I.DOT Assay Studio protocols can use several source and target plates, but `DispenseProtocol` only accepts one source plate and one target plate. `DispenseMultiPlateProtocol` in `ClientSample.cs` dispenses such a protocol in parts:
+
+1. `MultiPlateProtocol.Split` groups the steps by source plate and target plate (identifier, plate type and barcode), in the order each pair first appears in the file. Every pair is written to its own protocol next to the original (`<name>_part1.csv`, `<name>_part2.csv`, ...), with the header and settings of the original.
+2. Before each part, `LoadPlates` ejects the trays whose plate changes, asks the operator to insert the plates, retracts the trays and checks the barcodes, when the protocol has barcodes and the barcode reader is available. Override `LoadPlates` to let a robot or scheduler swap the plates instead.
+3. Each part is dispensed with `DispenseProtocol`, and its missed droplets are redispensed with `RedispenseMissedDrops` before the plates are swapped.
+4. If a part fails, the run stops and prints the part to continue with (`startAtPart`).
+
+The order of the plate pairs in the file decides how often plates are swapped. To swap the source plate as rarely as possible, list all steps of a source plate together, as in `Resources/TestSilaMultiPlate.csv`.
+
+When a source well is used by several parts, the splitter adds the volume that later parts still need to its "Additional Volume Per Source Well" in the earlier parts, so that the fill volume the I.DOT calculates stays right. Dispense-to-waste runs in every part, so such a well needs that volume extra; the splitter prints how much.
+
+```csharp
+await clientSample.DispenseMultiPlateProtocol(protocolPath, startAtPart: 1, maxRedispenseAttempts: 1);
+```
+
 #### Non-Observable Command
 
 A non-observablecommand is an RPC that will return immediately without streaming data during invocation. It has a simpler implementation on the client side.

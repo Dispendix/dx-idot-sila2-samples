@@ -1,5 +1,3 @@
-using System.Globalization;
-using System.Text;
 using System.Xml;
 using System.Xml.Linq;
 using Grpc.Core;
@@ -67,6 +65,10 @@ public class ClientSample
 
         // Initialize device and execute sample protocol
         InitIDotDevice(true).Wait();
+
+        // To dispense a protocol with several source and/or target plates instead, use:
+        // DispenseMultiPlateProtocol($"{AppDomain.CurrentDomain.BaseDirectory}Resources{Path.DirectorySeparatorChar}TestSilaMultiPlate.csv").Wait();
+
         int i = 1;
         while (true)
         {
@@ -497,7 +499,7 @@ public class ClientSample
 
             return results
                 .Where(res => res.TargetDropCount.Value > 0 && res.DetectedDropCount.Value < res.TargetDropCount.Value)
-                .GroupBy(res => (Source: NormalizeWell(res.SourceWell.Value), Target: NormalizeWell(res.TargetWell.Value)))
+                .GroupBy(res => (Source: CsvProtocol.NormalizeWell(res.SourceWell.Value), Target: CsvProtocol.NormalizeWell(res.TargetWell.Value)))
                 .Select(group => new MissedDropStep(
                     group.Key.Source,
                     group.Key.Target,
@@ -523,69 +525,41 @@ public class ClientSample
     {
         try
         {
-            string[] lines = File.ReadAllLines(sourceProtocolPath);
-
-            // The I.DOT CSV format: an optional "sep=," line, protocol information and settings lines, then the column header and the steps.
-            char separator = ',';
-            int headerIndex = -1;
-            string[] columns = Array.Empty<string>();
-            for (int i = 0; i < lines.Length; i++)
-            {
-                if (lines[i].StartsWith("sep=", StringComparison.OrdinalIgnoreCase) && lines[i].Length > 4)
-                {
-                    separator = lines[i][4];
-                    continue;
-                }
-
-                string[] fields = SplitCsvLine(lines[i], separator);
-                if (fields.Contains("Source Well") && fields.Contains("Target Well"))
-                {
-                    headerIndex = i;
-                    columns = fields;
-                    break;
-                }
-            }
-
-            int sourceWellColumn = Array.IndexOf(columns, "Source Well");
-            int targetWellColumn = Array.IndexOf(columns, "Target Well");
-            int volumeColumn = Array.FindIndex(columns, c => c.StartsWith("Volume", StringComparison.OrdinalIgnoreCase));
-            int additionalVolumeColumn = Array.FindIndex(columns, c => c.StartsWith("Additional Volume", StringComparison.OrdinalIgnoreCase));
-            if (headerIndex < 0 || volumeColumn < 0)
+            CsvProtocol protocol = CsvProtocol.Load(sourceProtocolPath);
+            int sourceWellColumn = protocol.GetColumn("Source Well");
+            int targetWellColumn = protocol.GetColumn("Target Well");
+            int volumeColumn = protocol.FindColumn("Volume");
+            int additionalVolumeColumn = protocol.FindColumn("Additional Volume");
+            if (volumeColumn < 0)
             {
                 Console.ForegroundColor = ConsoleColor.DarkRed;
-                Console.WriteLine($"Redispense: {sourceProtocolPath} has no 'Source Well', 'Target Well' and 'Volume [uL]' columns.");
+                Console.WriteLine($"Redispense: {sourceProtocolPath} has no 'Volume [uL]' column.");
                 Console.ResetColor();
                 return new List<MissedDropStep>();
             }
 
             var stepsToWrite = missedDropSteps.ToDictionary(step => (step.SourceWell, step.TargetWell));
             var writtenSteps = new List<MissedDropStep>();
-            var redispenseLines = lines.Take(headerIndex + 1).ToList();
-            int requiredColumns = new[] { sourceWellColumn, targetWellColumn, volumeColumn, additionalVolumeColumn }.Max() + 1;
+            var redispenseRows = new List<string[]>();
 
-            foreach (string line in lines.Skip(headerIndex + 1))
+            foreach (string[] row in protocol.Steps)
             {
-                string[] fields = SplitCsvLine(line, separator);
-                if (fields.Length < requiredColumns)
-                {
-                    continue;
-                }
-
                 // A pair is written once with the summed missed volume, even if the protocol has several steps for it
-                var key = (NormalizeWell(fields[sourceWellColumn]), NormalizeWell(fields[targetWellColumn]));
+                var key = (CsvProtocol.NormalizeWell(row[sourceWellColumn]), CsvProtocol.NormalizeWell(row[targetWellColumn]));
                 if (!stepsToWrite.Remove(key, out MissedDropStep? step))
                 {
                     continue;
                 }
 
-                fields[volumeColumn] = (step.MissedVolumeNl / 1000).ToString("0.######", CultureInfo.InvariantCulture);
+                string[] fields = (string[])row.Clone();
+                fields[volumeColumn] = CsvProtocol.FormatVolume(step.MissedVolumeNl / 1000);
                 if (additionalVolumeColumn >= 0)
                 {
                     // As in Assay Studio, no additional volume is assumed for a redispense
                     fields[additionalVolumeColumn] = "0";
                 }
 
-                redispenseLines.Add(JoinCsvLine(fields, separator));
+                redispenseRows.Add(fields);
                 writtenSteps.Add(step);
             }
 
@@ -601,12 +575,12 @@ public class ClientSample
 
             if (writtenSteps.Count > 0)
             {
-                File.WriteAllLines(redispenseProtocolPath, redispenseLines, new UTF8Encoding(true));
+                protocol.Save(redispenseProtocolPath, redispenseRows);
             }
 
             return writtenSteps;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
         {
             Console.ForegroundColor = ConsoleColor.DarkRed;
             Console.WriteLine($"Redispense: could not write the redispense protocol: {e.Message}");
@@ -616,65 +590,227 @@ public class ClientSample
     }
 
     /// <summary>
-    /// Brings well names into one format, so "A01" from a CSV protocol and "A1" match.
+    /// Dispenses a CSV protocol that uses several source and/or target plates, as I.DOT Assay Studio creates them.
+    /// DispenseProtocol only accepts one source plate and one target plate, so the protocol is split into one protocol per
+    /// source plate and target plate pair, in the order the pairs first appear in the file (see <see cref="MultiPlateProtocol.Split"/>).
+    /// The parts are dispensed one after the other. Before each part, the plates that change are swapped with <see cref="LoadPlates"/>.
+    /// After each part, missed droplets are redispensed while its plates are still loaded.
     /// </summary>
-    private static string NormalizeWell(string well)
+    /// <param name="protocolFilePath">
+    /// The multi-plate CSV protocol. The parts are written to the same folder, so this client must be able to write to it and,
+    /// as for DispenseProtocol, the I.DOT must be able to read it.
+    /// </param>
+    /// <param name="startAtPart">The part to start with, to continue a run that stopped.</param>
+    /// <param name="maxRedispenseAttempts">Maximum number of redispense runs per part. With 0, missed droplets are only reported.</param>
+    /// <returns>True when all parts were dispensed without errors and without missed droplets.</returns>
+    public async Task<bool> DispenseMultiPlateProtocol(string protocolFilePath, int startAtPart = 1, int maxRedispenseAttempts = 1)
     {
-        string trimmed = well.Trim().ToUpperInvariant();
-        int letters = 0;
-        while (letters < trimmed.Length && char.IsLetter(trimmed[letters]))
+        List<PlatePairProtocol> parts;
+        try
         {
-            letters++;
+            parts = MultiPlateProtocol.Split(protocolFilePath);
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            Console.ForegroundColor = ConsoleColor.DarkRed;
+            Console.WriteLine($"Multi-plate: could not split {protocolFilePath}: {e.Message}");
+            Console.ResetColor();
+            return false;
         }
 
-        return letters > 0 && int.TryParse(trimmed[letters..], out int column) ? $"{trimmed[..letters]}{column}" : trimmed;
-    }
-
-    private static string[] SplitCsvLine(string line, char separator)
-    {
-        var fields = new List<string>();
-        var field = new StringBuilder();
-        bool inQuotes = false;
-        for (int i = 0; i < line.Length; i++)
+        Console.WriteLine($"Multi-plate: {protocolFilePath} is dispensed in {parts.Count} part(s):");
+        foreach (PlatePairProtocol part in parts)
         {
-            char c = line[i];
-            if (inQuotes)
+            Console.WriteLine($"  Part {part.Number}: source plate {part.SourcePlate} => target plate {part.TargetPlate}, {part.StepCount} step(s)");
+        }
+
+        CsvPlate? loadedSourcePlate = null;
+        CsvPlate? loadedTargetPlate = null;
+        var partsWithMissedDrops = new List<int>();
+        foreach (PlatePairProtocol part in parts.Where(p => p.Number >= startAtPart))
+        {
+            bool changeSourcePlate = part.SourcePlate != loadedSourcePlate;
+            bool changeTargetPlate = part.TargetPlate != loadedTargetPlate;
+            if (changeSourcePlate || changeTargetPlate)
             {
-                if (c != '"')
+                bool loaded;
+                try
                 {
-                    field.Append(c);
+                    loaded = await LoadPlates(part, changeSourcePlate, changeTargetPlate);
                 }
-                else if (i + 1 < line.Length && line[i + 1] == '"')
+                catch (Exception e)
                 {
-                    field.Append('"');
-                    i++;
+                    Console.ForegroundColor = ConsoleColor.DarkRed;
+                    Console.WriteLine(ErrorHandling.HandleException(e));
+                    Console.ResetColor();
+                    loaded = false;
                 }
-                else
+
+                if (!loaded)
                 {
-                    inQuotes = false;
+                    ReportMultiPlateStop(parts, part, "its plates were not loaded");
+                    return false;
                 }
+
+                loadedSourcePlate = part.SourcePlate;
+                loadedTargetPlate = part.TargetPlate;
             }
-            else if (c == '"')
+
+            Console.ForegroundColor = ConsoleColor.DarkMagenta;
+            Console.WriteLine($"Multi-plate: dispensing part {part.Number}/{parts.Count} from {part.FilePath}");
+            Console.ResetColor();
+            if (!await DispenseProtocol(part.FilePath, false))
             {
-                inQuotes = true;
+                ReportMultiPlateStop(parts, part, "it did not finish without errors");
+                return false;
             }
-            else if (c == separator)
+
+            DropDetectionResult();
+            if (!await RedispenseMissedDrops(part.FilePath, maxRedispenseAttempts))
             {
-                fields.Add(field.ToString());
-                field.Clear();
-            }
-            else
-            {
-                field.Append(c);
+                partsWithMissedDrops.Add(part.Number);
             }
         }
 
-        fields.Add(field.ToString());
-        return fields.ToArray();
+        if (partsWithMissedDrops.Count > 0)
+        {
+            Console.ForegroundColor = ConsoleColor.DarkYellow;
+            Console.WriteLine($"Multi-plate: all parts were dispensed, but part(s) {string.Join(", ", partsWithMissedDrops)} may still have missed droplets.");
+            Console.ResetColor();
+            return false;
+        }
+
+        Console.ForegroundColor = ConsoleColor.DarkGreen;
+        Console.WriteLine($"Multi-plate: all {parts.Count} part(s) were dispensed.");
+        Console.ResetColor();
+        return true;
     }
 
-    private static string JoinCsvLine(IEnumerable<string> fields, char separator) =>
-        string.Join(separator, fields.Select(f => f.IndexOf(separator) >= 0 || f.Contains('"') ? $"\"{f.Replace("\"", "\"\"")}\"" : f));
+    private static void ReportMultiPlateStop(List<PlatePairProtocol> parts, PlatePairProtocol stoppedPart, string reason)
+    {
+        Console.ForegroundColor = ConsoleColor.DarkRed;
+        Console.WriteLine($"Multi-plate: stopped at part {stoppedPart.Number} because {reason}. Parts before it were dispensed.");
+        Console.WriteLine($"To continue, fix the problem and call DispenseMultiPlateProtocol with startAtPart: {stoppedPart.Number}. " +
+                          "If the part stopped while dispensing, remove its dispensed steps from its protocol first:");
+        foreach (PlatePairProtocol part in parts.Where(p => p.Number >= stoppedPart.Number))
+        {
+            Console.WriteLine($"  Part {part.Number}: {part.FilePath}");
+        }
+        Console.ResetColor();
+    }
+
+    /// <summary>
+    /// Swaps the plates for the next part of a multi-plate run: ejects the trays whose plate changes, asks the operator to put
+    /// the plates in, retracts the trays, and checks the barcodes of the new plates when the protocol has barcodes and the
+    /// barcode reader is available. A wrong plate is ejected again.
+    ///
+    /// Override this method to let a robot or scheduler swap the plates instead of an operator.
+    /// </summary>
+    /// <returns>False to stop the run.</returns>
+    protected virtual async Task<bool> LoadPlates(PlatePairProtocol part, bool changeSourcePlate, bool changeTargetPlate)
+    {
+        while (true)
+        {
+            if (changeSourcePlate)
+            {
+                await OpenTray("Source");
+            }
+
+            if (changeTargetPlate)
+            {
+                await OpenTray("Target");
+            }
+
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            if (changeSourcePlate)
+            {
+                Console.WriteLine($"Insert source plate {part.SourcePlate}.");
+            }
+
+            if (changeTargetPlate)
+            {
+                Console.WriteLine($"Insert target plate {part.TargetPlate}.");
+            }
+
+            Console.WriteLine("Press Enter when the plates are in place, or Esc to stop.");
+            Console.ResetColor();
+            if (!WaitForEnterOrEscape())
+            {
+                return false;
+            }
+
+            await CloseTray();
+
+            bool sourcePlateIsRight = !changeSourcePlate || await CheckBarcode("Source", part.SourcePlate);
+            bool targetPlateIsRight = !changeTargetPlate || await CheckBarcode("Target", part.TargetPlate);
+            if (sourcePlateIsRight && targetPlateIsRight)
+            {
+                return true;
+            }
+
+            changeSourcePlate = !sourcePlateIsRight;
+            changeTargetPlate = !targetPlateIsRight;
+        }
+    }
+
+    private static bool WaitForEnterOrEscape()
+    {
+        while (true)
+        {
+            ConsoleKey key = Console.ReadKey(intercept: true).Key;
+            if (key == ConsoleKey.Enter)
+            {
+                return true;
+            }
+
+            if (key == ConsoleKey.Escape)
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Checks that the plate in a tray has the barcode the protocol expects. Passes when the protocol has no barcode for
+    /// the plate or the barcode reader is not available.
+    /// </summary>
+    /// <param name="plateTray">"Source" or "Target".</param>
+    private async Task<bool> CheckBarcode(string plateTray, CsvPlate plate)
+    {
+        if (string.IsNullOrWhiteSpace(plate.Barcode))
+        {
+            return true;
+        }
+
+        bool barcodeReaderAvailable = _barcodeReaderServiceClient
+            .Get_BarcodeReaderAvailability(new Barcodereaderservice.Get_BarcodeReaderAvailability_Parameters())
+            .BarcodeReaderAvailability.Value;
+        if (!barcodeReaderAvailable)
+        {
+            Console.ForegroundColor = ConsoleColor.DarkYellow;
+            Console.WriteLine($"The barcode reader is not available, so the barcode of the {plateTray.ToLowerInvariant()} plate is not checked.");
+            Console.ResetColor();
+            return true;
+        }
+
+        CommandConfirmation command = _barcodeReaderServiceClient.ReadBarcodeOnPlate(
+            new Barcodereaderservice.ReadBarcodeOnPlate_Parameters { PlateTray = new String { Value = plateTray } });
+        using (AsyncServerStreamingCall<ExecutionInfo> call = _barcodeReaderServiceClient.ReadBarcodeOnPlate_Info(command.CommandExecutionUUID))
+        {
+            await WaitForExecutionCommend(call);
+        }
+
+        string barcode = _barcodeReaderServiceClient.ReadBarcodeOnPlate_Result(command.CommandExecutionUUID).Barcode.Value;
+        if (barcode == plate.Barcode)
+        {
+            return true;
+        }
+
+        Console.ForegroundColor = ConsoleColor.DarkRed;
+        Console.WriteLine($"The {plateTray.ToLowerInvariant()} plate has barcode '{barcode}', but this part needs {plate}.");
+        Console.ResetColor();
+        return false;
+    }
 
     public async Task SetFillVolume(string xmlSchema)
     {
