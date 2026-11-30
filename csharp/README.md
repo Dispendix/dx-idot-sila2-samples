@@ -87,6 +87,10 @@ public virtual Get_ServerName_Responses Get_ServerName(
     CancellationToken cancellationToken = default (CancellationToken))
 ```
 
+### Certificates and SSL/TLS
+
+The sample connects over TLS with server certificate validation turned off (`acceptAnyServerCertificate: true`). For what that means and how to turn validation on for production, see [docs/certificates-and-ssl.md](docs/certificates-and-ssl.md).
+
 ## Resources
 
 - [Official SiLA 2 Repository](https://gitlab.com/SiLA2)
